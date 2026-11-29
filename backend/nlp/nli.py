@@ -32,6 +32,9 @@ from transformers import AutoTokenizer, AutoModelForSequenceClassification
 NLI_MODEL_NAME = os.getenv(
     "NLI_MODEL", "MoritzLaurer/DeBERTa-v3-large-mnli-fever-anli-ling-wanli"
 )
+NLI_PROVIDER = os.getenv(
+    "NLI_PROVIDER", "groq" if os.getenv("APP_ENV") == "production" else "local"
+).lower()
 
 # ─────────────────────────────────────────────────────────────────────
 # KNOWN LIMITATION + WORKAROUND: general-purpose NLI models (trained on
@@ -188,20 +191,78 @@ def _predict_batch(pairs: list[tuple[str, str]]) -> list[NLIResult]:
     return results
 
 
+def _predict_batch_groq(pairs: list[tuple[str, str]]) -> list[NLIResult]:
+    """
+    Runs NLI classification using Groq's high-speed LLM inference.
+    Used in production to eliminate OOM issues on low-RAM container hosts (e.g. Render Free 512MB),
+    requiring 0 MB of host model RAM and executing in seconds.
+    """
+    import json
+    from backend.llm.grok_client import call_grok
+
+    if not pairs:
+        return []
+
+    results = []
+    chunk_size = 6
+    for i in range(0, len(pairs), chunk_size):
+        chunk = pairs[i : i + chunk_size]
+        items_text = []
+        for idx, (premise, hyp) in enumerate(chunk):
+            items_text.append(f"Pair {idx}:\nPREMISE: {premise}\nHYPOTHESIS: {hyp}\n")
+
+        user_prompt = "\n".join(items_text)
+        system_prompt = (
+            "You are a Natural Language Inference (NLI) classifier for scientific research papers.\n"
+            "For each (PREMISE, HYPOTHESIS) pair, determine if the premise entails, contradicts, or is neutral toward the hypothesis.\n"
+            "- 'entailment': The premise directly supports or proves the hypothesis.\n"
+            "- 'contradiction': The premise refutes the hypothesis.\n"
+            "- 'neutral': The premise does not contain enough info to confirm or refute.\n\n"
+            "Respond ONLY with valid JSON in this exact structure:\n"
+            '{"results": [{"index": 0, "label": "entailment", "confidence": 0.95}]}'
+        )
+
+        try:
+            raw = call_grok(system_prompt, user_prompt, max_tokens=600, temperature=0.0)
+            cleaned = raw.strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\n?", "", cleaned)
+                cleaned = re.sub(r"\n?```$", "", cleaned)
+            parsed = json.loads(cleaned)
+            res_list = parsed.get("results", [])
+            res_by_idx = {r["index"]: r for r in res_list if "index" in r}
+
+            for idx in range(len(chunk)):
+                if idx in res_by_idx:
+                    r = res_by_idx[idx]
+                    lbl = str(r.get("label", "neutral")).lower()
+                    if "entail" in lbl:
+                        lbl = "entailment"
+                    elif "contradict" in lbl:
+                        lbl = "contradiction"
+                    else:
+                        lbl = "neutral"
+                    conf = float(r.get("confidence", 0.85))
+                    results.append(NLIResult(label=lbl, confidence=conf))
+                else:
+                    results.append(NLIResult(label="neutral", confidence=0.5))
+        except Exception as e:
+            print(f"[_predict_batch_groq] Groq NLI fallback failed: {e}")
+            for _ in chunk:
+                results.append(NLIResult(label="neutral", confidence=0.5))
+
+    return results
+
+
 def check_entailment(evidence_text: str, claim_text: str, subject_name: str | None = None) -> NLIResult:
     """
     Single (evidence, claim) pair -> NLIResult.
-    evidence_text is the PREMISE (what we know to be true, from the paper).
-    claim_text is the HYPOTHESIS (what the LLM/user asserted).
-
-    subject_name: if provided, self-referential pronouns in evidence_text
-    ("we", "our") are resolved to this name first — see module docstring
-    above for why this matters and the empirical evidence behind it.
     """
-    if subject_name:
-        evidence_text = resolve_self_references(evidence_text, subject_name)
-
-    return _predict_batch([(evidence_text, claim_text)])[0]
+    return check_entailment_batch(
+        [(evidence_text, claim_text)],
+        subject_name=subject_name,
+        use_sentence_selection=False,
+    )[0]
 
 
 def check_entailment_batch(
@@ -212,21 +273,7 @@ def check_entailment_batch(
     top_n_sentences: int = 2,
 ) -> list[NLIResult]:
     """
-    Batched version — much faster than looping check_entailment() when
-    verifying many (evidence, claim) pairs at once (e.g. all Top-K evidence
-    against one claim, or one evidence chunk against many claims).
-
-    subject_name: see check_entailment() docstring.
-    subject_names: optional list of subject names (one per pair) for multi-document scenarios.
-    use_sentence_selection: if True (default), each premise is first reduced
-    to its most claim-relevant sentence(s) — see sentence_selection.py for
-    why this matters.
-    top_n_sentences: how many sentences to select per premise. Default 2
-    works well for simple, single-fact claims (validated Day 9). Compound
-    claims that synthesize multiple source facts (common in LLM-generated
-    claims — see Day 10 citation verification) may need a higher value
-    (e.g. 3) to have a chance of capturing all the relevant source sentences,
-    at some risk of including a topically-similar-but-irrelevant sentence.
+    Batched version — verifies many (evidence, claim) pairs at once.
     """
     if not pairs:
         return []
@@ -247,4 +294,12 @@ def check_entailment_batch(
     elif subject_name:
         pairs = [(resolve_self_references(premise, subject_name), hyp) for premise, hyp in pairs]
 
-    return _predict_batch(pairs)
+    # In production on low-RAM hosts (Render Free 512MB), use Groq API to avoid OOM
+    if NLI_PROVIDER == "groq":
+        return _predict_batch_groq(pairs)
+
+    try:
+        return _predict_batch(pairs)
+    except Exception as e:
+        print(f"[nli] Local model prediction failed ({e}), falling back to Groq NLI")
+        return _predict_batch_groq(pairs)

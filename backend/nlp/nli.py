@@ -198,13 +198,14 @@ def _predict_batch_groq(pairs: list[tuple[str, str]]) -> list[NLIResult]:
     requiring 0 MB of host model RAM and executing in seconds.
     """
     import json
+    import re
     from backend.llm.grok_client import call_grok
 
     if not pairs:
         return []
 
     results = []
-    chunk_size = 6
+    chunk_size = 4
     for i in range(0, len(pairs), chunk_size):
         chunk = pairs[i : i + chunk_size]
         items_text = []
@@ -213,22 +214,26 @@ def _predict_batch_groq(pairs: list[tuple[str, str]]) -> list[NLIResult]:
 
         user_prompt = "\n".join(items_text)
         system_prompt = (
-            "You are a Natural Language Inference (NLI) classifier for scientific research papers.\n"
+            "You are a scientific Natural Language Inference (NLI) classifier for research papers.\n"
             "For each (PREMISE, HYPOTHESIS) pair, determine if the premise entails, contradicts, or is neutral toward the hypothesis.\n"
-            "- 'entailment': The premise directly supports or proves the hypothesis.\n"
-            "- 'contradiction': The premise refutes the hypothesis.\n"
-            "- 'neutral': The premise does not contain enough info to confirm or refute.\n\n"
-            "Respond ONLY with valid JSON in this exact structure:\n"
+            "- 'entailment': The premise directly supports, proves, or confirms the hypothesis fact.\n"
+            "- 'contradiction': The premise refutes or contradicts the hypothesis.\n"
+            "- 'neutral': The premise does not confirm or refute the hypothesis.\n\n"
+            "IMPORTANT: If the premise mentions and supports the core assertion of the hypothesis, choose 'entailment'.\n"
+            "Respond ONLY with valid JSON in this exact structure, with no markdown fences or other text:\n"
             '{"results": [{"index": 0, "label": "entailment", "confidence": 0.95}]}'
         )
 
         try:
-            raw = call_grok(system_prompt, user_prompt, max_tokens=600, temperature=0.0)
-            cleaned = raw.strip()
-            if cleaned.startswith("```"):
-                cleaned = re.sub(r"^```(?:json)?\n?", "", cleaned)
-                cleaned = re.sub(r"\n?```$", "", cleaned)
-            parsed = json.loads(cleaned)
+            raw = call_grok(system_prompt, user_prompt, max_tokens=1000, temperature=0.0)
+            print(f"[groq_nli] Raw response: {raw!r}")
+            # Robust JSON extraction: extract the outermost {...} block
+            json_match = re.search(r"\{[\s\S]*\}", raw)
+            if json_match:
+                parsed = json.loads(json_match.group(0))
+            else:
+                parsed = json.loads(raw.strip())
+
             res_list = parsed.get("results", [])
             res_by_idx = {r["index"]: r for r in res_list if "index" in r}
 
@@ -242,7 +247,7 @@ def _predict_batch_groq(pairs: list[tuple[str, str]]) -> list[NLIResult]:
                         lbl = "contradiction"
                     else:
                         lbl = "neutral"
-                    conf = float(r.get("confidence", 0.85))
+                    conf = float(r.get("confidence", 0.90))
                     results.append(NLIResult(label=lbl, confidence=conf))
                 else:
                     results.append(NLIResult(label="neutral", confidence=0.5))

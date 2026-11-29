@@ -12,8 +12,12 @@ inserts will fail.
 
 import os
 from functools import lru_cache
+import torch
 
 from sentence_transformers import SentenceTransformer
+
+# Limit PyTorch to single-thread to keep RAM usage minimal
+torch.set_num_threads(1)
 
 EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 EMBEDDING_DIM = 384  # must match schema.sql vector(384)
@@ -22,17 +26,18 @@ EMBEDDING_DIM = 384  # must match schema.sql vector(384)
 @lru_cache(maxsize=1)
 def get_embedding_model() -> SentenceTransformer:
     """Loads the model once and caches it (first call pays the load cost)."""
-    return SentenceTransformer(EMBEDDING_MODEL_NAME)
+    return SentenceTransformer(EMBEDDING_MODEL_NAME, device="cpu")
 
 
 def embed_text(text: str) -> list[float]:
     """Embed a single string. Returns a plain Python list (pgvector-friendly)."""
     model = get_embedding_model()
-    vector = model.encode(text, normalize_embeddings=True)
+    with torch.inference_mode():
+        vector = model.encode(text, normalize_embeddings=True)
     return vector.tolist()
 
 
-def embed_texts(texts: list[str], batch_size: int = 32) -> list[list[float]]:
+def embed_texts(texts: list[str], batch_size: int = 8) -> list[list[float]]:
     """
     Embed many strings at once — much faster than calling embed_text() in a
     loop, since the model batches internally. Used during ingestion when we
@@ -41,5 +46,6 @@ def embed_texts(texts: list[str], batch_size: int = 32) -> list[list[float]]:
     if not texts:
         return []
     model = get_embedding_model()
-    vectors = model.encode(texts, batch_size=batch_size, normalize_embeddings=True)
+    with torch.inference_mode():
+        vectors = model.encode(texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False)
     return vectors.tolist()

@@ -4,6 +4,14 @@ Goal: prove the API layer is alive AND can talk to Postgres/pgvector.
 Run with:  uvicorn backend.api.main:app --reload
 """
 
+import os
+# Prevent glibc memory arena bloat on low-RAM containers
+os.environ["MALLOC_ARENA_MAX"] = "2"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+import torch
+torch.set_num_threads(1)
+
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles

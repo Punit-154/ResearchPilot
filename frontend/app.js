@@ -203,10 +203,16 @@ async function uploadPdf() {
 
   try {
     const resp = await fetch("/ingest/pdf", { method: "POST", body: formData });
-    const data = await resp.json();
+    let data;
+    try {
+      data = await resp.json();
+    } catch (e) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Server returned ${resp.status} ${resp.statusText || ""}: ${text.slice(0, 150)}`);
+    }
 
     if (!resp.ok) {
-      throw new Error(data.detail ? JSON.stringify(data.detail) : "Upload failed");
+      throw new Error(data && data.detail ? JSON.stringify(data.detail) : `Upload failed (${resp.status})`);
     }
 
     statusEl.textContent = `Uploaded: "${data.title}" (${data.num_pages} pages, id ${data.paper_id})`;

@@ -5,6 +5,7 @@ Run with:  uvicorn backend.api.main:app --reload
 """
 
 from fastapi import FastAPI, Depends
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -14,6 +15,14 @@ from backend.database import models  # noqa: F401  (ensures models are registere
 from backend.api.routes import ingestion, papers, query, verify, answer, baseline, history
 
 app = FastAPI(title="Research QA System")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 app.include_router(ingestion.router)
 app.include_router(papers.router)

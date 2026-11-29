@@ -1,0 +1,15 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+data/uploads/*
+!data/uploads/.gitkeep
+.git/
+.gitignore
+.env
+tests/
+evaluation/
+*.md
